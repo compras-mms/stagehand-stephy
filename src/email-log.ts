@@ -8,9 +8,10 @@
  *   2. getCapturedLog(): devuelve el log acumulado (con tope de tamaño para no
  *      mandar un correo gigante).
  *   3. sendRunLog(asunto, cuerpo, html): POST al webhook n8n `enviar-log-stephy`,
- *      que manda el correo a moises@mamasan.app vía Gmail. Se envía tanto la
- *      versión HTML (bonita, la que renderiza Gmail) como el texto plano `cuerpo`
- *      (fallback). Best-effort: nunca lanza, así un fallo de correo no rompe la
+ *      que manda el correo a moises@mamasan.app y compras@mamasan.app vía
+ *      Gmail. Se envía tanto la versión HTML (bonita, la que renderiza Gmail)
+ *      como el texto plano `cuerpo` (fallback). Best-effort: nunca lanza, así
+ *      un fallo de correo no rompe la
  *      corrida.
  */
 
@@ -81,7 +82,7 @@ export async function sendRunLog(
   html?: string,
 ): Promise<void> {
   // Corridas de laboratorio (calibración/diagnóstico): STEPHY_EMAIL=0 evita
-  // mandar a moises@mamasan.app un correo que no es de una corrida real.
+  // mandar al equipo un correo que no es de una corrida real.
   if (process.env.STEPHY_EMAIL === "0") {
     console.log("ⓘ [correo] STEPHY_EMAIL=0 → no se envía el log de esta corrida.");
     return;
@@ -95,7 +96,7 @@ export async function sendRunLog(
     if (!res.ok) {
       console.log(`⚠ [correo] enviar-log-stephy respondió HTTP ${res.status}.`);
     } else {
-      console.log(`✉  [correo] Log de la corrida enviado a moises@mamasan.app.`);
+      console.log(`✉  [correo] Log de la corrida enviado a moises@ y compras@.`);
     }
   } catch (err) {
     console.log(
