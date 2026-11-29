@@ -12,6 +12,8 @@
  * las métricas).
  */
 
+import { headersN8n, pistaN8n } from "./n8n-secreto.js";
+
 const REGISTRAR_CORRIDA_WEBHOOK_URL =
   process.env.REGISTRAR_CORRIDA_WEBHOOK_URL ??
   "https://n8n-n8n.40j1oe.easypanel.host/webhook/registrar-corrida-stephy";
@@ -83,11 +85,11 @@ export async function postRunTelemetry(payload: TelemetryPayload): Promise<void>
   try {
     const res = await fetch(REGISTRAR_CORRIDA_WEBHOOK_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...headersN8n("escritura") },
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
-      console.log(`⚠ [telemetría] registrar-corrida-stephy respondió HTTP ${res.status}.`);
+      console.log(`⚠ [telemetría] registrar-corrida-stephy respondió HTTP ${res.status}${pistaN8n(res.status, "escritura")}.`);
       return;
     }
     const data = (await res.json().catch(() => ({}))) as {

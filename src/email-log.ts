@@ -16,6 +16,7 @@
  */
 
 import { Buffer } from "node:buffer";
+import { headersN8n, pistaN8n } from "./n8n-secreto.js";
 
 // Tope para no mandar correos enormes (un log de corrida ronda ~30-60 KB; en
 // caso de error con stack traces puede crecer). 200k chars ≈ 200 KB.
@@ -90,11 +91,11 @@ export async function sendRunLog(
   try {
     const res = await fetch(ENVIAR_LOG_WEBHOOK_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...headersN8n("avisos") },
       body: JSON.stringify({ asunto, cuerpo, html }),
     });
     if (!res.ok) {
-      console.log(`⚠ [correo] enviar-log-stephy respondió HTTP ${res.status}.`);
+      console.log(`⚠ [correo] enviar-log-stephy respondió HTTP ${res.status}${pistaN8n(res.status, "avisos")}.`);
     } else {
       console.log(`✉  [correo] Log de la corrida enviado a moises@ y compras@.`);
     }
