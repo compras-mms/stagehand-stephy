@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 
-import { planIncrementalSearch, type SearchState } from "./search-state.js";
+import { fanOut, planIncrementalSearch, recordResults, type SearchState } from "./search-state.js";
 
 const now = Date.parse("2026-12-01T12:00:00Z");
 const iso = (h: number) => new Date(now - h * 3600_000).toISOString();
@@ -58,5 +58,21 @@ assert.equal(plan.skipped, 1);
 assert.equal(plan.considered, 8);
 assert.equal(plan.pruned, 1);
 assert.ok(!("YA_NO_VIENE" in state.trackings));
+
+// El NOP repetido recibe su copia del resultado (histórico y telemetría).
+const filas = fanOut(
+  [{ nop: "N1", id_venta: 120000, tracking_proveedor: "NUEVO_ALTO", receipt: "R1" }],
+  plan.sharedBy,
+);
+assert.deepEqual(
+  filas.map((f) => [f.nop, f.id_venta, f.receipt]),
+  [["N1", 120000, "R1"], ["N7", 85000, "R1"]],
+);
+
+// Un recibo hallado queda en backoff: si el webhook no lo movió, no vuelve al
+// frente de la cola como «nunca buscado».
+recordResults(state, { encontrados: [{ ...filas[0] }], noEncontrados: [] }, now);
+assert.equal(state.trackings.NUEVO_ALTO.lastResult, "receipt");
+assert.ok(Date.parse(state.trackings.NUEVO_ALTO.nextEligible) > now);
 
 console.log("✓ test-cola: orden por antigüedad y tracking único");

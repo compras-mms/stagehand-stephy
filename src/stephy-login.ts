@@ -3,6 +3,7 @@ import {
   runNopsConTracking,
   persistMatches,
   finalizeRunHistory,
+  type NopDetalle,
   type PersistResponse,
 } from "./nops-con-tracking.js";
 import {
@@ -13,6 +14,7 @@ import {
   type SearchMatch,
 } from "./search-receipts.js";
 import {
+  fanOut,
   loadSearchState,
   planIncrementalSearch,
   recordResults,
@@ -850,6 +852,8 @@ async function runOnce() {
           process.env.STEPHY_INCREMENTAL !== "0" && !override;
         runStats.incremental = incremental;
         let toSearch = nopsData;
+        let historyData = nopsData; // lo que se planificó, con los NOPs repetidos
+        let sharedBy = new Map<string, NopDetalle[]>();
         const state = incremental ? await loadSearchState() : null;
         if (incremental && state) {
           const plan = planIncrementalSearch(nopsData, state);
@@ -863,6 +867,11 @@ async function runOnce() {
               `Orden: nunca buscados y más tiempo sin buscar primero.`,
           );
           toSearch = { ...nopsData, nops_detalle: plan.dueDetalle };
+          sharedBy = plan.sharedBy;
+          historyData = {
+            ...nopsData,
+            nops_detalle: [...plan.dueDetalle, ...[...sharedBy.values()].flat()],
+          };
         }
 
         // --- Persistencia INCREMENTAL (durabilidad ante cortes) --------------
@@ -907,8 +916,8 @@ async function runOnce() {
           // 2. Telemetría EN CALIENTE: registrar los items del lote (marcando si
           //    el receipt quedó escrito en Supabase). Se acumulan aunque el
           //    watchdog mate la corrida después.
-          for (const m of batch.encontrados) runItems.push({ ...m, persistido_db: batchPersisted });
-          for (const m of batch.noEncontrados) runItems.push({ ...m, persistido_db: false });
+          for (const m of fanOut(batch.encontrados, sharedBy)) runItems.push({ ...m, persistido_db: batchPersisted });
+          for (const m of fanOut(batch.noEncontrados, sharedBy)) runItems.push({ ...m, persistido_db: false });
           // 3. Registrar el lote en el estado incremental y guardarlo en disco.
           //    Los "sesión expirada" no penalizan backoff (lo maneja recordResults).
           if (incremental && state) {
@@ -917,8 +926,11 @@ async function runOnce() {
           }
         };
 
-        const { encontrados, noEncontrados, sessionExpiredCount, guardaD } =
-          await searchAllTrackings(page, toSearch, { limit, onBatch: flushBatch });
+        const searched = await searchAllTrackings(page, toSearch, { limit, onBatch: flushBatch });
+        const { sessionExpiredCount, guardaD } = searched;
+        // Una fila por NOP en el histórico, también para los que compartían tracking.
+        const encontrados = fanOut(searched.encontrados, sharedBy);
+        const noEncontrados = fanOut(searched.noEncontrados, sharedBy);
         runStats.encontrados = encontrados.length;
         runStats.noEncontrados = noEncontrados.length;
         runStats.sessionExpired = sessionExpiredCount;
@@ -935,7 +947,7 @@ async function runOnce() {
             `\n⛔ Todas las búsquedas dieron "Sesión Expirada" (${sessionExpiredCount}). ` +
               "No se persistió nada; hay que resolver el permiso/sesión de Search.",
           );
-          await finalizeRunHistory(toSearch, encontrados, noEncontrados);
+          await finalizeRunHistory(historyData, encontrados, noEncontrados);
         } else {
           runStats.detalleActualizados = detalleSum;
           runStats.gruposActualizados = gruposSum;
@@ -953,7 +965,7 @@ async function runOnce() {
               };
           if (persistFailed) merged.persist_failed = true;
           runStats.writeBack = merged; // para la telemetría (payload crudo)
-          await finalizeRunHistory(toSearch, encontrados, noEncontrados, merged);
+          await finalizeRunHistory(historyData, encontrados, noEncontrados, merged);
         }
       }
     }

@@ -39,7 +39,7 @@ export interface TrackingState {
   lastSearched: string; // ISO — última búsqueda real
   attempts: number; // nº de búsquedas que NO hallaron receipt (avanza backoff)
   nextEligible: string; // ISO — no volver a buscar antes de esta hora
-  lastResult: "no-receipt" | "session-expired" | "sin-respuesta" | "pre-alerta";
+  lastResult: "no-receipt" | "session-expired" | "sin-respuesta" | "pre-alerta" | "receipt";
 }
 
 export interface SearchState {
@@ -123,6 +123,26 @@ export interface IncrementalPlan {
   pruned: number;
   /** NopDetalle vencidos que repetían un tracking ya en la cola (no se buscan). */
   duplicates: number;
+  /** Por tracking de la cola, los OTROS NOPs que lo comparten (para `fanOut`). */
+  sharedBy: Map<string, NopDetalle[]>;
+}
+
+/**
+ * Copia cada resultado a los NOPs que comparten su tracking y no se buscaron,
+ * para que la telemetría y el histórico sigan teniendo una fila por NOP.
+ */
+export function fanOut<T extends { nop: string; id_venta: NopDetalle["id_venta"]; tracking_proveedor: string }>(
+  matches: T[],
+  sharedBy: Map<string, NopDetalle[]>,
+): T[] {
+  const out: T[] = [];
+  for (const m of matches) {
+    out.push(m);
+    for (const d of sharedBy.get(m.tracking_proveedor?.trim() ?? "") ?? []) {
+      out.push({ ...m, nop: d.nop, id_venta: d.id_venta });
+    }
+  }
+  return out;
 }
 
 /** id_venta más bajo de un NopDetalle (desempate: la venta más vieja primero). */
@@ -157,6 +177,7 @@ export function planIncrementalSearch(
   const seen = new Set<string>();
   const due: { d: NopDetalle; lastMs: number; venta: number }[] = [];
   const dueByKey = new Map<string, (typeof due)[number]>();
+  const sharedBy = new Map<string, NopDetalle[]>();
   const noTracking: NopDetalle[] = [];
   let skipped = 0;
   let duplicates = 0;
@@ -176,6 +197,7 @@ export function planIncrementalSearch(
       if (first) {
         duplicates++;
         first.venta = Math.min(first.venta, minVenta(d));
+        sharedBy.set(key, [...(sharedBy.get(key) ?? []), d]);
       }
       continue;
     }
@@ -212,7 +234,7 @@ export function planIncrementalSearch(
     }
   }
 
-  return { dueDetalle, skipped, considered: detalle.length, pruned, duplicates };
+  return { dueDetalle, skipped, considered: detalle.length, pruned, duplicates, sharedBy };
 }
 
 /**
@@ -244,20 +266,20 @@ export function recordResults(
   for (const e of results.encontrados) {
     const key = e.tracking_proveedor?.trim();
     if (!key) continue;
-    if (e.sin_recibo) {
-      // Pre-alerta: hay que volver, pero no en la corrida siguiente.
-      const prev = state.trackings[key];
-      const attempts = (prev?.attempts ?? 0) + 1;
-      state.trackings[key] = {
-        firstSeen: prev?.firstSeen ?? nowIso,
-        lastSearched: nowIso,
-        attempts,
-        nextEligible: new Date(nowMs + backoffMs(attempts)).toISOString(),
-        lastResult: "pre-alerta",
-      };
-      continue;
-    }
-    delete state.trackings[key];
+    // Hallado (recibo o pre-alerta): se registra con backoff en vez de borrarlo.
+    // Si el write-back lo movió, n8n deja de devolverlo y la depuración lo quita
+    // en la corrida siguiente. Si el webhook lo descartó (p. ej. tracking
+    // compartido entre clientes) no vuelve al frente de la cola como «nunca
+    // buscado» en cada corrida.
+    const prev = state.trackings[key];
+    const attempts = (prev?.attempts ?? 0) + 1;
+    state.trackings[key] = {
+      firstSeen: prev?.firstSeen ?? nowIso,
+      lastSearched: nowIso,
+      attempts,
+      nextEligible: new Date(nowMs + backoffMs(attempts)).toISOString(),
+      lastResult: e.sin_recibo ? "pre-alerta" : "receipt",
+    };
   }
 
   for (const ne of results.noEncontrados) {
