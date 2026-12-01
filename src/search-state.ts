@@ -121,10 +121,30 @@ export interface IncrementalPlan {
   considered: number;
   /** Cuántos trackings se depuraron del estado (ya no vienen de n8n). */
   pruned: number;
+  /** NopDetalle vencidos que repetían un tracking ya en la cola (no se buscan). */
+  duplicates: number;
+}
+
+/** id_venta más bajo de un NopDetalle (desempate: la venta más vieja primero). */
+function minVenta(d: NopDetalle): number {
+  const ids = (Array.isArray(d.id_venta) ? d.id_venta : [d.id_venta])
+    .map(Number)
+    .filter((n) => Number.isFinite(n) && n > 0);
+  return ids.length ? Math.min(...ids) : Number.MAX_SAFE_INTEGER;
 }
 
 /**
- * Decide qué trackings buscar esta corrida y DEPURA el estado. Muta `state`
+ * Decide qué trackings buscar esta corrida y DEPURA el estado.
+ *
+ * La cola sale ORDENADA y SIN REPETIDOS (caso 2026-12-01: el watchdog cortaba
+ * cada corrida a ~670 búsquedas y, como n8n entrega por `id_venta DESC`, las
+ * ventas viejas no se buscaban nunca):
+ *   1. primero lo nunca buscado; luego lo que lleva más tiempo sin buscarse;
+ *   2. a igual condición, la venta más vieja primero;
+ *   3. un tracking se busca UNA vez aunque lo compartan varios NOPs: el write-back
+ *      (`actualizar-receipts`) va por tracking_proveedor y mueve todos sus productos.
+ *
+ * Muta `state`
  * (elimina entradas que ya no vienen de n8n). NO escribe a disco; el caller
  * guarda con saveSearchState tras registrar resultados.
  */
@@ -135,29 +155,51 @@ export function planIncrementalSearch(
 ): IncrementalPlan {
   const detalle = Array.isArray(nopsData.nops_detalle) ? nopsData.nops_detalle : [];
   const seen = new Set<string>();
-  const dueDetalle: NopDetalle[] = [];
+  const due: { d: NopDetalle; lastMs: number; venta: number }[] = [];
+  const dueByKey = new Map<string, (typeof due)[number]>();
+  const noTracking: NopDetalle[] = [];
   let skipped = 0;
+  let duplicates = 0;
 
   for (const d of detalle) {
     const key = trackingKey(d);
     if (!key) {
       // Sin tracking: no cuesta búsqueda real (searchAllTrackings lo salta),
       // pero lo dejamos pasar para que quede en no-encontrados como antes.
-      dueDetalle.push(d);
+      noTracking.push(d);
+      continue;
+    }
+    if (seen.has(key)) {
+      // Otro NOP con el mismo tracking: no se busca otra vez, pero su venta
+      // cuenta para el orden si es más vieja.
+      const first = dueByKey.get(key);
+      if (first) {
+        duplicates++;
+        first.venta = Math.min(first.venta, minVenta(d));
+      }
       continue;
     }
     seen.add(key);
     const st = state.trackings[key];
     if (!st) {
-      dueDetalle.push(d); // nunca visto → buscar ya
+      const item = { d, lastMs: -Infinity, venta: minVenta(d) }; // nunca visto
+      due.push(item);
+      dueByKey.set(key, item);
       continue;
     }
     if (Date.parse(st.nextEligible) <= nowMs) {
-      dueDetalle.push(d); // backoff vencido → toca de nuevo
+      // backoff vencido → toca de nuevo
+      const last = Date.parse(st.lastSearched);
+      const item = { d, lastMs: Number.isFinite(last) ? last : -Infinity, venta: minVenta(d) };
+      due.push(item);
+      dueByKey.set(key, item);
     } else {
       skipped++;
     }
   }
+
+  due.sort((a, b) => (a.lastMs === b.lastMs ? a.venta - b.venta : a.lastMs - b.lastMs));
+  const dueDetalle = [...due.map((x) => x.d), ...noTracking];
 
   // Depura: quita del estado los trackings que YA NO vienen de n8n. Salen de la
   // lista cuando encontraron receipt (write-back → tracking_courier → excluidos)
@@ -170,7 +212,7 @@ export function planIncrementalSearch(
     }
   }
 
-  return { dueDetalle, skipped, considered: detalle.length, pruned };
+  return { dueDetalle, skipped, considered: detalle.length, pruned, duplicates };
 }
 
 /**

@@ -858,7 +858,9 @@ async function runOnce() {
           console.log(
             `\n→ [incremental] De ${plan.considered} NOPs de n8n: ` +
               `${plan.dueDetalle.length} por buscar (nuevos o backoff vencido), ` +
-              `${plan.skipped} en backoff, ${plan.pruned} depurado(s) del estado.`,
+              `${plan.skipped} en backoff, ${plan.duplicates} tracking(s) repetido(s) ` +
+              `omitido(s), ${plan.pruned} depurado(s) del estado. ` +
+              `Orden: nunca buscados y más tiempo sin buscar primero.`,
           );
           toSearch = { ...nopsData, nops_detalle: plan.dueDetalle };
         }
