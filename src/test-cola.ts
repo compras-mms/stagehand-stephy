@@ -69,9 +69,13 @@ assert.deepEqual(
   [["N1", 120000, "R1"], ["N7", 85000, "R1"]],
 );
 
-// Un recibo hallado queda en backoff: si el webhook no lo movió, no vuelve al
-// frente de la cola como «nunca buscado».
-recordResults(state, { encontrados: [{ ...filas[0] }], noEncontrados: [] }, now);
+// Un recibo que n8n descartó queda en backoff aunque siga en la cola.
+recordResults(
+  state,
+  { encontrados: [filas[0]], noEncontrados: [] },
+  new Map([["NUEVO_ALTO", "discarded"]]),
+  now,
+);
 assert.equal(state.trackings.NUEVO_ALTO.lastResult, "receipt");
 assert.ok(Date.parse(state.trackings.NUEVO_ALTO.nextEligible) > now);
 

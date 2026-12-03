@@ -92,9 +92,36 @@ export interface PersistResponse {
   detalle_a_actualizar?: number | string;
   grupos_a_actualizar?: number | string;
   // En ambas ramas: filas afectadas (detalle/grupos), con valores actual vs nuevo en preview.
-  detalle?: unknown[];
+  detalle?: Array<{ tracking_proveedor?: string }>;
+  detalle_pa?: Array<{ tracking_proveedor?: string }>;
+  descartados?: Array<{ tp?: string }>;
   grupos?: unknown[];
   [key: string]: unknown;
+}
+
+export type WriteOutcome = "persisted" | "discarded";
+
+/** Resultado por tracking según las filas que devolvió actualizar-receipts. */
+export function readWriteOutcomes(response: PersistResponse | null): Map<string, WriteOutcome> {
+  const outcomes = new Map<string, WriteOutcome>();
+  if (!response || response.preview) return outcomes;
+
+  if (Array.isArray(response.descartados)) {
+    for (const row of response.descartados) {
+      if (typeof row?.tp === "string") outcomes.set(row.tp.trim(), "discarded");
+    }
+  }
+  // Un conflicto de recibo puede aparecer en descartados y aun así haber
+  // avanzado de estatus. Las filas actualizadas en detalle_pa tienen prioridad.
+  for (const rows of [response.detalle, response.detalle_pa]) {
+    if (!Array.isArray(rows)) continue;
+    for (const row of rows) {
+      if (typeof row?.tracking_proveedor === "string") {
+        outcomes.set(row.tracking_proveedor.trim(), "persisted");
+      }
+    }
+  }
+  return outcomes;
 }
 
 // ==========================================================================

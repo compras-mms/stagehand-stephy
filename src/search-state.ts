@@ -24,7 +24,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { NopDetalle, NopsResponse } from "./nops-con-tracking.js";
+import type { NopDetalle, NopsResponse, WriteOutcome } from "./nops-con-tracking.js";
 import type { SearchMatch } from "./search-receipts.js";
 
 const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -238,27 +238,15 @@ export function planIncrementalSearch(
 }
 
 /**
- * Registra en el estado el resultado de la corrida. Los ENCONTRADOS se sacan del
- * estado (se persisten y n8n dejará de devolverlos). Los NO encontrados avanzan
- * su backoff, salvo dos clases que NO son "aún sin receipt" y por eso quedan
- * elegibles para la próxima corrida sin penalización:
- *
- *   - `sesion_expirada` — fallo de infra: no llegamos a preguntar.
- *   - `sin_respuesta` (guarda D′) — preguntamos pero la respuesta de NUESTRA
- *     petición nunca llegó. Antes esto se colaba como "no encontrado" y mandaba
- *     al backoff de 6/12/24 h a trackings que SÍ tenían recibo (los falsos
- *     negativos que destapó la calibración 1.1: 2 de 7).
- *
- * Excepción entre los ENCONTRADOS: los hallados por PRE-ALERTA (`sin_recibo`)
- * son un hallazgo a medias — el paquete está en Miami, pero su número de recibo
- * aún no existe, y `nops-con-tracking` los sigue devolviendo mientras
- * `tracking_courier` esté NULL. Si se borraran del estado como los demás
- * quedarían elegibles en TODAS las corridas siguientes, re-buscando lo mismo sin
- * parar. Se registran con backoff, como cualquier «vuelve a mirarlo más tarde».
+ * Un hallazgo entra en backoff cuando n8n confirma que lo movió o lo descartó.
+ * Sin respuesta de escritura por tracking, queda elegible para la próxima corrida.
+ * Los no encontrados avanzan su backoff si la consulta confirmó que aún no hay
+ * recibo. Una sesión expirada o una búsqueda sin respuesta propia se reintentan.
  */
 export function recordResults(
   state: SearchState,
   results: { encontrados: SearchMatch[]; noEncontrados: SearchMatch[] },
+  writeOutcomes: ReadonlyMap<string, WriteOutcome>,
   nowMs: number = Date.now(),
 ): void {
   const nowIso = new Date(nowMs).toISOString();
@@ -266,11 +254,10 @@ export function recordResults(
   for (const e of results.encontrados) {
     const key = e.tracking_proveedor?.trim();
     if (!key) continue;
-    // Hallado (recibo o pre-alerta): se registra con backoff en vez de borrarlo.
-    // Si el write-back lo movió, n8n deja de devolverlo y la depuración lo quita
-    // en la corrida siguiente. Si el webhook lo descartó (p. ej. tracking
-    // compartido entre clientes) no vuelve al frente de la cola como «nunca
-    // buscado» en cada corrida.
+    if (!writeOutcomes.has(key)) {
+      delete state.trackings[key];
+      continue;
+    }
     const prev = state.trackings[key];
     const attempts = (prev?.attempts ?? 0) + 1;
     state.trackings[key] = {

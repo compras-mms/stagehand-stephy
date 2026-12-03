@@ -2,6 +2,7 @@ import { makeStagehand, resolveStagehandEnv } from "./stagehand.js";
 import {
   runNopsConTracking,
   persistMatches,
+  readWriteOutcomes,
   finalizeRunHistory,
   type NopDetalle,
   type PersistResponse,
@@ -890,34 +891,33 @@ async function runOnce() {
 
       const flushBatch = async (batch: SearchBatch): Promise<void> => {
         // 1. Persistir los receipts hallados del lote cuanto antes.
-        let batchPersisted = false;
+        let response: PersistResponse | null = null;
         if (batch.encontrados.length > 0) {
           persistAttempted = true;
-          const pr = await persistMatches(batch.encontrados, { preview });
-          if (pr) {
-            persistResponses.push(pr);
+          response = await persistMatches(batch.encontrados, { preview });
+          if (response) {
+            persistResponses.push(response);
             detalleSum += toNum(
-              preview ? pr.detalle_a_actualizar : pr.detalle_actualizados,
+              preview ? response.detalle_a_actualizar : response.detalle_actualizados,
             );
             gruposSum += toNum(
-              preview ? pr.grupos_a_actualizar : pr.grupos_actualizados,
+              preview ? response.grupos_a_actualizar : response.grupos_actualizados,
             );
-            // En preview NO se escribió nada (dry-run); solo cuenta como
-            // persistido cuando fue escritura real y el POST tuvo éxito.
-            batchPersisted = !preview;
           } else {
             runStats.failedWriteBatches++;
           }
         }
-        // 2. Telemetría EN CALIENTE: registrar los items del lote (marcando si
-        //    el receipt quedó escrito en Supabase). Se acumulan aunque el
-        //    watchdog mate la corrida después.
-        for (const m of fanOut(batch.encontrados, sharedBy)) runItems.push({ ...m, persistido_db: batchPersisted });
+        // 2. Telemetría por NOP y resultado de escritura por tracking.
+        const writeOutcomes = readWriteOutcomes(preview ? null : response);
+        for (const m of fanOut(batch.encontrados, sharedBy)) {
+          const persisted = writeOutcomes.get(m.tracking_proveedor.trim()) === "persisted";
+          runItems.push({ ...m, persistido_db: persisted });
+        }
         for (const m of fanOut(batch.noEncontrados, sharedBy)) runItems.push({ ...m, persistido_db: false });
         // 3. Registrar el lote en el estado incremental y guardarlo en disco.
         //    Los "sesión expirada" no penalizan backoff (lo maneja recordResults).
         if (incremental && state) {
-          recordResults(state, batch);
+          recordResults(state, batch, writeOutcomes);
           await saveSearchState(state);
         }
       };

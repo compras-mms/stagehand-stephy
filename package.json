@@ -17,7 +17,8 @@
     "test:guarda-d": "tsx src/test-guarda-d.ts",
     "test:cola": "tsx src/test-cola.ts",
     "test:webhooks": "tsx src/test-webhooks.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:write-back": "tsx src/test-write-back.ts"
   },
   "dependencies": {
     "@browserbasehq/stagehand": "^3",
