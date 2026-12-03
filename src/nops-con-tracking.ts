@@ -19,7 +19,8 @@ import { headersN8n, pistaN8n } from "./n8n-secreto.js";
  *   3. finalizeRunHistory(): escribe los archivos de la corrida en
  *      history/<fecha_hora>/ y borra el archivo de trabajo de data/.
  *
- * Todo es best-effort: un fallo de n8n NO rompe el login.
+ * Un fallo de lectura detiene la búsqueda. Un fallo de escritura se devuelve
+ * al llamador para que pueda informar el lote fallido y continuar con los demás.
  */
 
 const WEBHOOK_URL =
@@ -103,9 +104,9 @@ export interface PersistResponse {
 /**
  * Dispara el workflow "nops-con-tracking" y guarda la respuesta en
  * data/nops-con-tracking.json (archivo de TRABAJO; se archiva/borra al final
- * en finalizeRunHistory). Devuelve el payload (o null si falla). No lanza.
+ * en finalizeRunHistory). Si falla el webhook, lanza con el motivo.
  */
-export async function runNopsConTracking(): Promise<NopsResponse | null> {
+export async function runNopsConTracking(): Promise<NopsResponse> {
   console.log(`\n→ [n8n] Disparando workflow "nops-con-tracking"…`);
   console.log(`  POST ${WEBHOOK_URL}`);
 
@@ -117,14 +118,11 @@ export async function runNopsConTracking(): Promise<NopsResponse | null> {
       body: "{}",
     });
     if (!res.ok) {
-      console.log(`⚠ [n8n] El webhook respondió HTTP ${res.status}${pistaN8n(res.status, "lectura")}. Continúo sin los NOPs.`);
-      return null;
+      throw new Error(`HTTP ${res.status}${pistaN8n(res.status, "lectura")}`);
     }
     data = (await res.json()) as NopsResponse;
   } catch (err) {
-    console.log(`⚠ [n8n] No se pudo contactar el webhook: ${(err as Error).message}.`);
-    console.log("  Continúo con el flujo del navegador de todas formas.");
-    return null;
+    throw new Error(`[n8n] Falló la lectura de nops-con-tracking: ${(err as Error).message}`, { cause: err });
   }
 
   console.log(

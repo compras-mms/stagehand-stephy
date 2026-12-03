@@ -70,7 +70,7 @@ interface RunStats {
   guardaD: GuardaDStats | null;
   detalleActualizados: number | string | null;
   gruposActualizados: number | string | null;
-  persistFailed: boolean;
+  failedWriteBatches: number;
   writeBack: unknown;
   error: string | null;
   /**
@@ -101,7 +101,7 @@ const runStats: RunStats = {
   guardaD: null,
   detalleActualizados: null,
   gruposActualizados: null,
-  persistFailed: false,
+  failedWriteBatches: 0,
   writeBack: null,
   error: null,
   consigneeRan: false,
@@ -815,7 +815,6 @@ async function runOnce() {
   if (process.env.STEPHY_SEARCH === "1" && menuOpen) {
     const limit = Number(process.env.STEPHY_SEARCH_LIMIT) || undefined;
     const preview = process.env.STEPHY_PREVIEW === "1";
-    runStats.searchRan = true;
     runStats.preview = preview;
 
     const onSearch = await gotoSearchViaMenu(page);
@@ -836,137 +835,132 @@ async function runOnce() {
           }
         : // Dispara n8n DESPUÉS de entrar a Search (como pidió Jaime).
           await runNopsConTracking();
-      if (!nopsData) {
-        console.log("⚠ Sin NOPs de n8n; no hay nada que buscar.");
-      } else {
-        // Telemetría: NOPs con tracking que devolvió n8n (universo considerado).
-        runStats.nopsTotal = Array.isArray(nopsData.nops_detalle)
-          ? nopsData.nops_detalle.length
-          : (nopsData.total_nops ?? null);
-        // #4 — Búsqueda incremental: no re-buscar cada corrida los ~145
-        // trackings sin receipt. Filtra a los NUEVOS + los que vencieron su
-        // backoff, y depura del estado los que n8n ya no devuelve (encontraron
-        // receipt). Se desactiva con STEPHY_INCREMENTAL=0 o con el override de
-        // trackings de prueba (que fuerza buscar exactamente esos).
-        const incremental =
-          process.env.STEPHY_INCREMENTAL !== "0" && !override;
-        runStats.incremental = incremental;
-        let toSearch = nopsData;
-        let historyData = nopsData; // lo que se planificó, con los NOPs repetidos
-        let sharedBy = new Map<string, NopDetalle[]>();
-        const state = incremental ? await loadSearchState() : null;
+      runStats.searchRan = true;
+      // Telemetría: NOPs con tracking que devolvió n8n (universo considerado).
+      runStats.nopsTotal = Array.isArray(nopsData.nops_detalle)
+        ? nopsData.nops_detalle.length
+        : (nopsData.total_nops ?? null);
+      // #4 — Búsqueda incremental: no re-buscar cada corrida los ~145
+      // trackings sin receipt. Filtra a los NUEVOS + los que vencieron su
+      // backoff, y depura del estado los que n8n ya no devuelve (encontraron
+      // receipt). Se desactiva con STEPHY_INCREMENTAL=0 o con el override de
+      // trackings de prueba (que fuerza buscar exactamente esos).
+      const incremental =
+        process.env.STEPHY_INCREMENTAL !== "0" && !override;
+      runStats.incremental = incremental;
+      let toSearch = nopsData;
+      let historyData = nopsData; // lo que se planificó, con los NOPs repetidos
+      let sharedBy = new Map<string, NopDetalle[]>();
+      const state = incremental ? await loadSearchState() : null;
+      if (incremental && state) {
+        const plan = planIncrementalSearch(nopsData, state);
+        runStats.incrementalDue = plan.dueDetalle.length;
+        runStats.incrementalSkipped = plan.skipped;
+        console.log(
+          `\n→ [incremental] De ${plan.considered} NOPs de n8n: ` +
+            `${plan.dueDetalle.length} por buscar (nuevos o backoff vencido), ` +
+            `${plan.skipped} en backoff, ${plan.duplicates} tracking(s) repetido(s) ` +
+            `omitido(s), ${plan.pruned} depurado(s) del estado. ` +
+            `Orden: nunca buscados y más tiempo sin buscar primero.`,
+        );
+        toSearch = { ...nopsData, nops_detalle: plan.dueDetalle };
+        sharedBy = plan.sharedBy;
+        historyData = {
+          ...nopsData,
+          nops_detalle: [...plan.dueDetalle, ...[...sharedBy.values()].flat()],
+        };
+      }
+
+      // --- Persistencia INCREMENTAL (durabilidad ante cortes) --------------
+      // El write-back a Supabase y el guardado del estado incremental ya NO
+      // corren solo al final del loop: `searchAllTrackings` nos entrega lotes
+      // conforme avanza (onBatch) y los persistimos EN CALIENTE. Así, si el
+      // watchdog (#2) o un corte de CDP (#3) matan la corrida a mitad, lo
+      // hallado hasta ese punto YA quedó escrito en Supabase y con su backoff
+      // registrado, en vez de perderse. `persistMatches` y el webhook son
+      // idempotentes; cada tracking llega en UN solo lote → sin doble conteo.
+      const toNum = (v: unknown): number => {
+        const n = Number(v);
+        return Number.isFinite(n) ? n : 0;
+      };
+      let persistAttempted = false; // ¿hubo algún receipt que persistir?
+      let detalleSum = 0;
+      let gruposSum = 0;
+      const persistResponses: unknown[] = [];
+
+      const flushBatch = async (batch: SearchBatch): Promise<void> => {
+        // 1. Persistir los receipts hallados del lote cuanto antes.
+        let batchPersisted = false;
+        if (batch.encontrados.length > 0) {
+          persistAttempted = true;
+          const pr = await persistMatches(batch.encontrados, { preview });
+          if (pr) {
+            persistResponses.push(pr);
+            detalleSum += toNum(
+              preview ? pr.detalle_a_actualizar : pr.detalle_actualizados,
+            );
+            gruposSum += toNum(
+              preview ? pr.grupos_a_actualizar : pr.grupos_actualizados,
+            );
+            // En preview NO se escribió nada (dry-run); solo cuenta como
+            // persistido cuando fue escritura real y el POST tuvo éxito.
+            batchPersisted = !preview;
+          } else {
+            runStats.failedWriteBatches++;
+          }
+        }
+        // 2. Telemetría EN CALIENTE: registrar los items del lote (marcando si
+        //    el receipt quedó escrito en Supabase). Se acumulan aunque el
+        //    watchdog mate la corrida después.
+        for (const m of fanOut(batch.encontrados, sharedBy)) runItems.push({ ...m, persistido_db: batchPersisted });
+        for (const m of fanOut(batch.noEncontrados, sharedBy)) runItems.push({ ...m, persistido_db: false });
+        // 3. Registrar el lote en el estado incremental y guardarlo en disco.
+        //    Los "sesión expirada" no penalizan backoff (lo maneja recordResults).
         if (incremental && state) {
-          const plan = planIncrementalSearch(nopsData, state);
-          runStats.incrementalDue = plan.dueDetalle.length;
-          runStats.incrementalSkipped = plan.skipped;
-          console.log(
-            `\n→ [incremental] De ${plan.considered} NOPs de n8n: ` +
-              `${plan.dueDetalle.length} por buscar (nuevos o backoff vencido), ` +
-              `${plan.skipped} en backoff, ${plan.duplicates} tracking(s) repetido(s) ` +
-              `omitido(s), ${plan.pruned} depurado(s) del estado. ` +
-              `Orden: nunca buscados y más tiempo sin buscar primero.`,
-          );
-          toSearch = { ...nopsData, nops_detalle: plan.dueDetalle };
-          sharedBy = plan.sharedBy;
-          historyData = {
-            ...nopsData,
-            nops_detalle: [...plan.dueDetalle, ...[...sharedBy.values()].flat()],
-          };
+          recordResults(state, batch);
+          await saveSearchState(state);
         }
+      };
 
-        // --- Persistencia INCREMENTAL (durabilidad ante cortes) --------------
-        // El write-back a Supabase y el guardado del estado incremental ya NO
-        // corren solo al final del loop: `searchAllTrackings` nos entrega lotes
-        // conforme avanza (onBatch) y los persistimos EN CALIENTE. Así, si el
-        // watchdog (#2) o un corte de CDP (#3) matan la corrida a mitad, lo
-        // hallado hasta ese punto YA quedó escrito en Supabase y con su backoff
-        // registrado, en vez de perderse. `persistMatches` y el webhook son
-        // idempotentes; cada tracking llega en UN solo lote → sin doble conteo.
-        const toNum = (v: unknown): number => {
-          const n = Number(v);
-          return Number.isFinite(n) ? n : 0;
-        };
-        let persistAttempted = false; // ¿hubo algún receipt que persistir?
-        let persistFailed = false; // ¿algún lote falló el POST a Supabase?
-        let detalleSum = 0;
-        let gruposSum = 0;
-        const persistResponses: unknown[] = [];
+      const searched = await searchAllTrackings(page, toSearch, { limit, onBatch: flushBatch });
+      const { sessionExpiredCount, guardaD } = searched;
+      // Una fila por NOP en el histórico, también para los que compartían tracking.
+      const encontrados = fanOut(searched.encontrados, sharedBy);
+      const noEncontrados = fanOut(searched.noEncontrados, sharedBy);
+      runStats.encontrados = encontrados.length;
+      runStats.noEncontrados = noEncontrados.length;
+      runStats.sessionExpired = sessionExpiredCount;
+      runStats.guardaD = guardaD;
 
-        const flushBatch = async (batch: SearchBatch): Promise<void> => {
-          // 1. Persistir los receipts hallados del lote cuanto antes.
-          let batchPersisted = false;
-          if (batch.encontrados.length > 0) {
-            persistAttempted = true;
-            const pr = await persistMatches(batch.encontrados, { preview });
-            if (pr) {
-              persistResponses.push(pr);
-              detalleSum += toNum(
-                preview ? pr.detalle_a_actualizar : pr.detalle_actualizados,
-              );
-              gruposSum += toNum(
-                preview ? pr.grupos_a_actualizar : pr.grupos_actualizados,
-              );
-              // En preview NO se escribió nada (dry-run); solo cuenta como
-              // persistido cuando fue escritura real y el POST tuvo éxito.
-              batchPersisted = !preview;
-            } else {
-              persistFailed = true;
+      // Caso "todo sesión expirada" (0 hallados, nada persistido): sin archivo
+      // supabase en el histórico (como antes). En cualquier otro caso dejamos el
+      // 4º archivo con las sumas de los lotes (aunque sean 0).
+      const allSessionExpired =
+        sessionExpiredCount > 0 && encontrados.length === 0 && !persistAttempted;
+      if (allSessionExpired) {
+        console.log(
+          `\n⛔ Todas las búsquedas dieron "Sesión Expirada" (${sessionExpiredCount}). ` +
+            "No se persistió nada; hay que resolver el permiso/sesión de Search.",
+        );
+        await finalizeRunHistory(historyData, encontrados, noEncontrados);
+      } else {
+        runStats.detalleActualizados = detalleSum;
+        runStats.gruposActualizados = gruposSum;
+        const merged: PersistResponse = preview
+          ? {
+              preview: true,
+              detalle_a_actualizar: detalleSum,
+              grupos_a_actualizar: gruposSum,
+              batches: persistResponses,
             }
-          }
-          // 2. Telemetría EN CALIENTE: registrar los items del lote (marcando si
-          //    el receipt quedó escrito en Supabase). Se acumulan aunque el
-          //    watchdog mate la corrida después.
-          for (const m of fanOut(batch.encontrados, sharedBy)) runItems.push({ ...m, persistido_db: batchPersisted });
-          for (const m of fanOut(batch.noEncontrados, sharedBy)) runItems.push({ ...m, persistido_db: false });
-          // 3. Registrar el lote en el estado incremental y guardarlo en disco.
-          //    Los "sesión expirada" no penalizan backoff (lo maneja recordResults).
-          if (incremental && state) {
-            recordResults(state, batch);
-            await saveSearchState(state);
-          }
-        };
-
-        const searched = await searchAllTrackings(page, toSearch, { limit, onBatch: flushBatch });
-        const { sessionExpiredCount, guardaD } = searched;
-        // Una fila por NOP en el histórico, también para los que compartían tracking.
-        const encontrados = fanOut(searched.encontrados, sharedBy);
-        const noEncontrados = fanOut(searched.noEncontrados, sharedBy);
-        runStats.encontrados = encontrados.length;
-        runStats.noEncontrados = noEncontrados.length;
-        runStats.sessionExpired = sessionExpiredCount;
-        runStats.guardaD = guardaD;
-        runStats.persistFailed = persistFailed;
-
-        // Caso "todo sesión expirada" (0 hallados, nada persistido): sin archivo
-        // supabase en el histórico (como antes). En cualquier otro caso dejamos el
-        // 4º archivo con las sumas de los lotes (aunque sean 0).
-        const allSessionExpired =
-          sessionExpiredCount > 0 && encontrados.length === 0 && !persistAttempted;
-        if (allSessionExpired) {
-          console.log(
-            `\n⛔ Todas las búsquedas dieron "Sesión Expirada" (${sessionExpiredCount}). ` +
-              "No se persistió nada; hay que resolver el permiso/sesión de Search.",
-          );
-          await finalizeRunHistory(historyData, encontrados, noEncontrados);
-        } else {
-          runStats.detalleActualizados = detalleSum;
-          runStats.gruposActualizados = gruposSum;
-          const merged: PersistResponse = preview
-            ? {
-                preview: true,
-                detalle_a_actualizar: detalleSum,
-                grupos_a_actualizar: gruposSum,
-                batches: persistResponses,
-              }
-            : {
-                detalle_actualizados: detalleSum,
-                grupos_actualizados: gruposSum,
-                batches: persistResponses,
-              };
-          if (persistFailed) merged.persist_failed = true;
-          runStats.writeBack = merged; // para la telemetría (payload crudo)
-          await finalizeRunHistory(historyData, encontrados, noEncontrados, merged);
-        }
+          : {
+              detalle_actualizados: detalleSum,
+              grupos_actualizados: gruposSum,
+              batches: persistResponses,
+            };
+        if (runStats.failedWriteBatches > 0) merged.persist_failed = true;
+        runStats.writeBack = merged; // para la telemetría (payload crudo)
+        await finalizeRunHistory(historyData, encontrados, noEncontrados, merged);
       }
     }
   }
@@ -1192,13 +1186,20 @@ function esc(s: unknown): string {
     .replace(/>/g, "&gt;");
 }
 
+function getRunError(): string | null {
+  if (!runStats.failedWriteBatches) return runStats.error;
+  const pending = runStats.preview ? "sin previsualizar" : "sin guardar";
+  const failed = `[n8n] actualizar-receipts dejó ${runStats.failedWriteBatches} lote(s) ${pending}.`;
+  return runStats.error ? `${failed} ${runStats.error}` : failed;
+}
+
 /**
  * Clasifica la corrida para el historial de salud (#11). Sana = completó login +
  * búsqueda sin error. NO se cuenta "0 receipts" como fallo (con incremental es lo
  * normal). El orden importa: `error` cubre también el watchdog (setea runStats.error).
  */
 function classifyRun(): { ok: boolean; reason: RunReason } {
-  if (runStats.error) return { ok: false, reason: "error" };
+  if (getRunError()) return { ok: false, reason: "error" };
   if (!runStats.loginOk) return { ok: false, reason: "login-failed" };
   // La corrida de consignatarios no busca trackings a propósito: "no-search" ahí
   // sería un falso fallo (correo de alarma + racha #11 contaminada).
@@ -1233,7 +1234,8 @@ async function buildEmailContent(): Promise<{
   cuerpo: string;
   html: string;
 }> {
-  const estado = runStats.error
+  const error = getRunError();
+  const estado = error
     ? "❌ ERROR"
     : runStats.loginOk
       ? "✅ OK"
@@ -1302,7 +1304,7 @@ async function buildEmailContent(): Promise<{
         ? "sin write-back"
         : `${runStats.detalleActualizados ?? "?"} producto(s), ${runStats.gruposActualizados ?? "?"} grupo(s)`
     }`,
-    runStats.error ? `Error:         ${runStats.error.split("\n")[0]}` : null,
+    error ? `Error:         ${error.split("\n")[0]}` : null,
     health && health.streak > 0
       ? `Racha fallos:  ${health.streak} corrida(s) seguida(s) sin completar` +
         ` (umbral ${health.threshold}${health.alert ? " — 🚨 ALERTA" : ""})`
@@ -1314,7 +1316,7 @@ async function buildEmailContent(): Promise<{
   const sep = "=".repeat(60);
   const cuerpo = `${resumen}\n\n${sep}\nLOG COMPLETO DE LA CORRIDA\n${sep}\n\n${getCapturedLog()}`;
 
-  const html = buildEmailHtml({ estado, inicio, fin, health });
+  const html = buildEmailHtml({ inicio, fin, health, error });
   return { asunto, cuerpo, html };
 }
 
@@ -1326,15 +1328,15 @@ async function buildEmailContent(): Promise<{
  * layout y un pie "MamaSAN · … · generado". El nodo Gmail lo envía como HTML.
  */
 function buildEmailHtml(ctx: {
-  estado: string;
   inicio: string;
   fin: string;
   health: Awaited<ReturnType<typeof recordRunHealth>> | null;
+  error: string | null;
 }): string {
-  const { estado, inicio, fin, health } = ctx;
+  const { inicio, fin, health, error } = ctx;
 
   // Paleta según resultado: verde OK · ámbar login-falló · rojo error.
-  const kind: "ok" | "warn" | "error" = runStats.error
+  const kind: "ok" | "warn" | "error" = error
     ? "error"
     : runStats.loginOk
       ? "ok"
@@ -1409,10 +1411,10 @@ function buildEmailHtml(ctx: {
       `🚨 ${health.streak} corridas seguidas sin completar — revisar el bot.</td></tr>`
     : "";
 
-  const errorBox = runStats.error
+  const errorBox = error
     ? `<tr><td style="padding:8px 24px 0">` +
       `<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:12px 14px;color:#991b1b;font-size:13px">` +
-      `<b>Error:</b> ${esc(runStats.error.split("\n")[0])}</div></td></tr>`
+      `<b>Error:</b> ${esc(error.split("\n")[0])}</div></td></tr>`
     : "";
 
   // Fase 4.2 — caja ámbar con las señales del bug de recibos cruzados. Solo
@@ -1564,9 +1566,10 @@ async function finishRun(opts: { exitCode: number; watchdog?: boolean }): Promis
   try {
     const usage = getLlmUsage();
     const costUsd = await estimateLlmCostUsd(usage);
+    const error = getRunError();
     const estado = opts.watchdog
       ? "watchdog"
-      : runStats.error
+      : error
         ? "error"
         : runStats.loginOk
           ? "ok"
@@ -1597,7 +1600,7 @@ async function finishRun(opts: { exitCode: number; watchdog?: boolean }): Promis
         sesion_expirada: runStats.sessionExpired,
         detalle_actualizados: numOrNull(runStats.detalleActualizados),
         grupos_actualizados: numOrNull(runStats.gruposActualizados),
-        persist_failed: runStats.persistFailed,
+        persist_failed: runStats.failedWriteBatches > 0,
         llm_model: usage.model || null,
         llm_calls: usage.calls,
         llm_errors: usage.errors,
@@ -1607,7 +1610,7 @@ async function finishRun(opts: { exitCode: number; watchdog?: boolean }): Promis
         llm_ms: usage.ms,
         llm_cost_usd: costUsd,
         write_back: runStats.writeBack,
-        error_msg: runStats.error,
+        error_msg: error,
       },
       items: runItems.map((m) => ({
         nop: m.nop,
@@ -1632,7 +1635,9 @@ armWatchdog();
 
 main()
   .then(async () => {
-    await finishRun({ exitCode: 0 });
+    const exitCode = getRunError() ? 1 : 0;
+    await finishRun({ exitCode });
+    process.exitCode = exitCode;
   })
   .catch(async (err) => {
     runStats.error = (err && (err.stack || err.message)) || String(err);

@@ -16,6 +16,7 @@
     "inspect": "tsx src/inspect-dom.ts",
     "test:guarda-d": "tsx src/test-guarda-d.ts",
     "test:cola": "tsx src/test-cola.ts",
+    "test:webhooks": "tsx src/test-webhooks.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
