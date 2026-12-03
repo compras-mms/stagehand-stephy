@@ -12,7 +12,7 @@
  * las métricas).
  */
 
-import { headersN8n, pistaN8n } from "./n8n-secreto.js";
+import { n8nHeaders, n8nAuthHint } from "./n8n-secreto.js";
 
 const REGISTRAR_CORRIDA_WEBHOOK_URL =
   process.env.REGISTRAR_CORRIDA_WEBHOOK_URL ??
@@ -85,11 +85,11 @@ export async function postRunTelemetry(payload: TelemetryPayload): Promise<void>
   try {
     const res = await fetch(REGISTRAR_CORRIDA_WEBHOOK_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...headersN8n("escritura") },
+      headers: { "Content-Type": "application/json", ...n8nHeaders("escritura") },
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
-      console.log(`⚠ [telemetría] registrar-corrida-stephy respondió HTTP ${res.status}${pistaN8n(res.status, "escritura")}.`);
+      console.log(`⚠ [telemetría] registrar-corrida-stephy respondió HTTP ${res.status}${n8nAuthHint(res.status, "escritura")}.`);
       return;
     }
     const data = (await res.json().catch(() => ({}))) as {
