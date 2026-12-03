@@ -32,7 +32,10 @@ export * from "./search-receipts-original.js";
 export async function gotoSearchViaMenu() { return true; }
 export async function searchAllTrackings(_page, nops, { onBatch }) {
   const encontrados = (nops.nops_detalle ?? []).map(({ nop, id_venta, tracking_proveedor }) => ({
-    nop, id_venta, tracking_proveedor, receipt: "R-" + tracking_proveedor, resultado: "encontrado",
+    nop, id_venta, tracking_proveedor,
+    ...(tracking_proveedor === "PRE_ALERTA"
+      ? { sin_recibo: true, resultado: "pre_alerta" }
+      : { receipt: "R-" + tracking_proveedor, resultado: "encontrado" }),
   }));
   const size = Number(process.env.TEST_BATCH_SIZE);
   for (let i = 0; i < encontrados.length; i += size) {

@@ -73,7 +73,7 @@ assert.deepEqual(
 recordResults(
   state,
   { encontrados: [filas[0]], noEncontrados: [] },
-  new Map([["NUEVO_ALTO", "discarded"]]),
+  true,
   now,
 );
 assert.equal(state.trackings.NUEVO_ALTO.lastResult, "receipt");

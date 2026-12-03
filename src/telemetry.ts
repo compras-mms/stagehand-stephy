@@ -27,7 +27,7 @@ export interface TelemetryItem {
   resultado: string | null;
   motivo: string | null;
   ms: number | null;
-  persistido_db: boolean;
+  persistido_db: boolean; // n8n confirmó un cambio de recibo o de estatus.
 }
 
 /** Fila de corrida (1 por ejecución). */

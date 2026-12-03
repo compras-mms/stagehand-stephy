@@ -908,7 +908,8 @@ async function runOnce() {
           }
         }
         // 2. Telemetría por NOP y resultado de escritura por tracking.
-        const writeOutcomes = readWriteOutcomes(preview ? null : response);
+        const writeResponse = preview || response?.preview ? null : response;
+        const writeOutcomes = readWriteOutcomes(writeResponse);
         for (const m of fanOut(batch.encontrados, sharedBy)) {
           const persisted = writeOutcomes.get(m.tracking_proveedor.trim()) === "persisted";
           runItems.push({ ...m, persistido_db: persisted });
@@ -917,7 +918,7 @@ async function runOnce() {
         // 3. Registrar el lote en el estado incremental y guardarlo en disco.
         //    Los "sesión expirada" no penalizan backoff (lo maneja recordResults).
         if (incremental && state) {
-          recordResults(state, batch, writeOutcomes);
+          recordResults(state, batch, writeResponse !== null);
           await saveSearchState(state);
         }
       };
@@ -927,6 +928,7 @@ async function runOnce() {
       // Una fila por NOP en el histórico, también para los que compartían tracking.
       const encontrados = fanOut(searched.encontrados, sharedBy);
       const noEncontrados = fanOut(searched.noEncontrados, sharedBy);
+      // Estos totales cuentan NOPs, incluidos los que comparten tracking.
       runStats.encontrados = encontrados.length;
       runStats.noEncontrados = noEncontrados.length;
       runStats.sessionExpired = sessionExpiredCount;

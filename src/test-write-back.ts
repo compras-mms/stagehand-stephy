@@ -36,8 +36,42 @@ test("un lote mixto registra lo que n8n movió y lo que descartó por tracking",
     run.telemetry.items.map(({ nop, persistido_db }) => [nop, persistido_db]),
     [["N1", true], ["N2", false], ["N3", false], ["N4", true], ["N5", false]],
   );
-  assert.deepEqual(eligibleNextRun(input, run.state), ["SIN_RESULTADO"]);
+  assert.deepEqual(eligibleNextRun(input, run.state), []);
 });
+
+for (const { label, write, exitCode, expectedQueue } of [
+  {
+    label: "una respuesta válida sin filas",
+    write: { body: {
+      detalle_actualizados: 0, grupos_actualizados: 0, detalle: [], detalle_pa: [], descartados: [],
+    } },
+    exitCode: 0,
+    expectedQueue: ["OTRO_TRACKING"],
+  },
+  {
+    label: "un HTTP 503",
+    write: { status: 503 },
+    exitCode: 1,
+    expectedQueue: ["PRE_ALERTA", "OTRO_TRACKING"],
+  },
+  {
+    label: "una respuesta inválida",
+    write: { body: { message: "Workflow was started" } },
+    exitCode: 1,
+    expectedQueue: ["PRE_ALERTA", "OTRO_TRACKING"],
+  },
+]) {
+  test(`cola de la próxima corrida para una pre-alerta ya avanzada tras ${label}`, async () => {
+    const input = nops("PRE_ALERTA");
+    const run = await runWithWebhooks({ read: { body: input }, writes: [write] });
+    assert.deepEqual(run.writes, [[
+      { tracking_proveedor: "PRE_ALERTA", receipt: null, pre_alerta: true },
+    ]]);
+    assert.deepEqual(run.telemetry.items.map((m) => m.persistido_db), [false]);
+    assert.deepEqual(eligibleNextRun(nops("PRE_ALERTA", "OTRO_TRACKING"), run.state), expectedQueue);
+    assert.equal(run.exitCode, exitCode);
+  });
+}
 
 for (const { label, write, preview, exitCode } of [
   { label: "HTTP 503", write: { status: 503 }, preview: false, exitCode: 1 },

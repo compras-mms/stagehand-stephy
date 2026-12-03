@@ -4,9 +4,7 @@ rem  Wrapper para el Programador de tareas de Windows.
 rem  Corre el pipeline Stephy en modo AUTOMATICO (sin esperar Enter) y guarda
 rem  un log con timestamp en data\auto-runs.log.
 rem
-rem  Tareas que lo invocan:
-rem    - MamaSAN-Stephy-AM : lun-vie 10:30
-rem    - MamaSAN-Stephy-PM : todos los dias 18:30
+rem  MamaSAN-Stephy-Noche lo invoca cada 2 h de 17:00 a 07:00.
 rem ============================================================================
 setlocal
 set "PROJ=C:\Users\MMS Server\Desktop\MamaSAN\Stagehand\stagehand-stephy"

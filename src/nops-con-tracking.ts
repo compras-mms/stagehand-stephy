@@ -1,6 +1,7 @@
 import { mkdir, writeFile, rm, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
 import { headersN8n, pistaN8n } from "./n8n-secreto.js";
 
 /**
@@ -82,22 +83,25 @@ interface MatchResult {
   motivo?: string;
 }
 
+const rowCount = z.number().int().nonnegative().or(z.string().regex(/^\d+$/)).optional();
+const trackingRows = z.array(z.object({ tracking_proveedor: z.string().optional() }).passthrough()).optional();
+const persistResponse = z.object({
+  detalle_actualizados: rowCount,
+  grupos_actualizados: rowCount,
+  preview: z.boolean().optional(),
+  detalle_a_actualizar: rowCount,
+  grupos_a_actualizar: rowCount,
+  detalle: trackingRows,
+  detalle_pa: trackingRows,
+  descartados: z.array(z.object({ tp: z.string().optional() }).passthrough()).optional(),
+  grupos: z.array(z.unknown()).optional(),
+}).passthrough().refine((data) => [
+  data.detalle_actualizados, data.grupos_actualizados, data.detalle_a_actualizar,
+  data.grupos_a_actualizar, data.detalle, data.detalle_pa, data.descartados, data.grupos,
+].some((value) => value !== undefined));
+
 /** Respuesta del webhook `actualizar-receipts` (write-back a Supabase). */
-export interface PersistResponse {
-  // Rama de escritura real:
-  detalle_actualizados?: number | string;
-  grupos_actualizados?: number | string;
-  // Rama preview (dry-run, no escribe): cuántas filas CAMBIARÍAN.
-  preview?: boolean;
-  detalle_a_actualizar?: number | string;
-  grupos_a_actualizar?: number | string;
-  // En ambas ramas: filas afectadas (detalle/grupos), con valores actual vs nuevo en preview.
-  detalle?: Array<{ tracking_proveedor?: string }>;
-  detalle_pa?: Array<{ tracking_proveedor?: string }>;
-  descartados?: Array<{ tp?: string }>;
-  grupos?: unknown[];
-  [key: string]: unknown;
-}
+export type PersistResponse = z.infer<typeof persistResponse>;
 
 export type WriteOutcome = "persisted" | "discarded";
 
@@ -219,9 +223,7 @@ export async function persistMatches(
 
   if (payload.length === 0) {
     console.log("  ⓘ No hay matches que persistir; nada que procesar.");
-    return preview
-      ? { preview: true, detalle_a_actualizar: 0, grupos_a_actualizar: 0, detalle: [], grupos: [] }
-      : { detalle_actualizados: 0, grupos_actualizados: 0, detalle: [], grupos: [] };
+    return null;
   }
 
   console.log(`  POST ${ACTUALIZAR_RECEIPTS_WEBHOOK_URL}`);
@@ -241,8 +243,13 @@ export async function persistMatches(
       return null;
     }
     // El "Respond to Webhook" puede devolver el objeto suelto o dentro de un array.
-    const raw = (await res.json()) as PersistResponse | PersistResponse[];
-    const data = Array.isArray(raw) ? raw[0] ?? {} : raw;
+    const raw: unknown = await res.json();
+    const parsed = persistResponse.safeParse(Array.isArray(raw) ? raw[0] : raw);
+    if (!parsed.success) {
+      console.log("⚠ [n8n] actualizar-receipts devolvió una respuesta inválida.");
+      return null;
+    }
+    const data = parsed.data;
     if (preview) {
       console.log(
         `✓ [n8n] PREVIEW (NO se escribió nada): cambiarían ${data.detalle_a_actualizar ?? "?"} ` +

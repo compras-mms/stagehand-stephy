@@ -24,7 +24,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { NopDetalle, NopsResponse, WriteOutcome } from "./nops-con-tracking.js";
+import type { NopDetalle, NopsResponse } from "./nops-con-tracking.js";
 import type { SearchMatch } from "./search-receipts.js";
 
 const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -115,7 +115,7 @@ export async function saveSearchState(state: SearchState): Promise<void> {
 export interface IncrementalPlan {
   /** NopDetalle que SÍ se buscarán esta corrida (nuevos o con backoff vencido). */
   dueDetalle: NopDetalle[];
-  /** Cuántos se saltaron por backoff aún vigente. */
+  /** Trackings únicos que se saltaron por backoff aún vigente. */
   skipped: number;
   /** Total de NopDetalle considerados (lo que trajo n8n). */
   considered: number;
@@ -238,15 +238,16 @@ export function planIncrementalSearch(
 }
 
 /**
- * Un hallazgo entra en backoff cuando n8n confirma que lo movió o lo descartó.
- * Sin respuesta de escritura por tracking, queda elegible para la próxima corrida.
+ * Un hallazgo entra en backoff si n8n respondió al lote de escritura,
+ * aunque el tracking no haya cambiado de estatus. Ante un fallo o preview,
+ * queda elegible para la próxima corrida.
  * Los no encontrados avanzan su backoff si la consulta confirmó que aún no hay
  * recibo. Una sesión expirada o una búsqueda sin respuesta propia se reintentan.
  */
 export function recordResults(
   state: SearchState,
   results: { encontrados: SearchMatch[]; noEncontrados: SearchMatch[] },
-  writeOutcomes: ReadonlyMap<string, WriteOutcome>,
+  writeBatchSucceeded: boolean,
   nowMs: number = Date.now(),
 ): void {
   const nowIso = new Date(nowMs).toISOString();
@@ -254,7 +255,7 @@ export function recordResults(
   for (const e of results.encontrados) {
     const key = e.tracking_proveedor?.trim();
     if (!key) continue;
-    if (!writeOutcomes.has(key)) {
+    if (!writeBatchSucceeded) {
       delete state.trackings[key];
       continue;
     }
