@@ -1,6 +1,7 @@
 import { mkdir, writeFile, rm, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { n8nHeaders, n8nAuthHint } from "./n8n-secreto.js";
 
 /**
  * NOPs con tracking ←→ Receipts (StephyTracking) — write-back a Supabase.
@@ -112,11 +113,11 @@ export async function runNopsConTracking(): Promise<NopsResponse | null> {
   try {
     const res = await fetch(WEBHOOK_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...n8nHeaders("lectura") },
       body: "{}",
     });
     if (!res.ok) {
-      console.log(`⚠ [n8n] El webhook respondió HTTP ${res.status}. Continúo sin los NOPs.`);
+      console.log(`⚠ [n8n] El webhook respondió HTTP ${res.status}${n8nAuthHint(res.status, "lectura")}. Continúo sin los NOPs.`);
       return null;
     }
     data = (await res.json()) as NopsResponse;
@@ -205,12 +206,12 @@ export async function persistMatches(
   try {
     const res = await fetch(ACTUALIZAR_RECEIPTS_WEBHOOK_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...n8nHeaders("escritura") },
       body,
     });
     if (!res.ok) {
       console.log(
-        `⚠ [n8n] actualizar-receipts respondió HTTP ${res.status}. No se ${preview ? "previsualizó" : "persistió"}.`,
+        `⚠ [n8n] actualizar-receipts respondió HTTP ${res.status}${n8nAuthHint(res.status, "escritura")}. No se ${preview ? "previsualizó" : "persistió"}.`,
       );
       return null;
     }
